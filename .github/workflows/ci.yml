@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - name: Unit tests
+        run: ci/unit-test.sh
+
+  game-session:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    concurrency:
+      group: game-session-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: ./.github/workflows/game-session-test.yml
+    secrets:
+      FLEET_ID: ${{ secrets.FLEET_ID }}
+      ROLE_ARN: ${{ secrets.ROLE_ARN }}
+
+  gate:
+    if: always()
+    needs: [unit, game-session]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Check results
+        env:
+          UNIT_RESULT: ${{ needs.unit.result }}
+          GAME_SESSION_RESULT: ${{ needs.game-session.result }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          echo "unit: $UNIT_RESULT"
+          echo "game-session: $GAME_SESSION_RESULT"
+          [ "$UNIT_RESULT" = success ]
+          if [ "$FROM_FORK" = true ]; then
+            [ "$GAME_SESSION_RESULT" = skipped ]
+          else
+            [ "$GAME_SESSION_RESULT" = success ]
+          fi
