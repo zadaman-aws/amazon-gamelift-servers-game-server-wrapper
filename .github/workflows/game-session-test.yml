@@ -1,0 +1,186 @@
+name: game-session-test
+
+on:
+  workflow_call:
+    secrets:
+      FLEET_ID:
+        description: Anywhere fleet ID.
+        required: true
+      ROLE_ARN:
+        description: Role assumed by aws_test_driver through GitHub OIDC.
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-west-2
+  AWS_DEFAULT_REGION: us-west-2
+  LOCATION: custom-gh-ci
+  RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+  COMPUTE_NAME: gh-${{ github.run_id }}-${{ github.run_attempt }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  game_server_pr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Make key pair
+        run: |
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/k.pem"
+          mkdir -p "$RUNNER_TEMP/a"
+          openssl pkey -in "$RUNNER_TEMP/k.pem" -pubout -out "$RUNNER_TEMP/a/pub.pem"
+
+      - name: Upload public key
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: handoff-a-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a
+          retention-days: 1
+
+      - name: Wait for encrypted token
+        timeout-minutes: 11
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for _ in $(seq 60); do
+            gh run download "$GITHUB_RUN_ID" -n "handoff-b-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/b" 2>/dev/null && break
+            sleep 10
+          done
+          test -f "$RUNNER_TEMP/b/payload.enc"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Build the test server
+        run: ci/integ-test.sh build
+
+      - name: Run integration test
+        timeout-minutes: 12
+        run: |
+          umask 077
+          openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/k.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+            -in "$RUNNER_TEMP/b/payload.enc" -out "$RUNNER_TEMP/payload"
+          { read -r FLEET_ID; read -r AUTH_TOKEN; } < "$RUNNER_TEMP/payload"
+          echo "::add-mask::$FLEET_ID"
+          echo "::add-mask::$AUTH_TOKEN"
+          HOST_ID=$(jq -er .host_id "$RUNNER_TEMP/b/meta.json")
+          WS_URL=$(jq -er .ws_url "$RUNNER_TEMP/b/meta.json")
+          [[ "$FLEET_ID" =~ ^fleet-[A-Za-z0-9-]{1,64}$ ]] || { echo "bad fleet id" >&2; exit 1; }
+          [[ "$AUTH_TOKEN" =~ ^[A-Za-z0-9-]{1,64}$ ]] || { echo "bad auth token" >&2; exit 1; }
+          [[ "$HOST_ID" =~ ^[A-Za-z0-9-]{1,128}$ ]] || { echo "bad host id" >&2; exit 1; }
+          [[ "$WS_URL" == wss://* ]] || { echo "bad websocket url" >&2; exit 1; }
+          FLEET_ID="$FLEET_ID" HOST_ID="$HOST_ID" WS_URL="$WS_URL" AUTH_TOKEN="$AUTH_TOKEN" \
+            ci/integ-test.sh run
+
+      - name: Remove key and token
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/k.pem" "$RUNNER_TEMP/payload" "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+
+  aws_test_driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    env:
+      FLEET_ID: ${{ secrets.FLEET_ID }}
+    steps:
+      - name: Wait for public key
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for _ in $(seq 30); do
+            gh run download "$GITHUB_RUN_ID" -n "handoff-a-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/a" 2>/dev/null && break
+            sleep 10
+          done
+          test -f "$RUNNER_TEMP/a/pub.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/a/pub.pem" -noout
+
+      - name: Get OIDC token and workflow commit
+        env:
+          ROLE_ARN: ${{ secrets.ROLE_ARN }}
+        run: |
+          echo "::add-mask::$ROLE_ARN"
+          echo "::add-mask::$(cut -d: -f5 <<<"$ROLE_ARN")"
+          echo "::add-mask::$FLEET_ID"
+          umask 077
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value > "$RUNNER_TEMP/jwt"
+          echo "::add-mask::$(cat "$RUNNER_TEMP/jwt")"
+          sha=$(python3 -c 'import sys,json,base64; p=open(sys.argv[1]).read().strip().split(".")[1]; print(json.loads(base64.urlsafe_b64decode(p+"=="*2)).get("job_workflow_sha",""))' "$RUNNER_TEMP/jwt")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "job_workflow_sha claim missing" >&2; exit 1; }
+          echo "SHARED_CI_REF=$sha" >> "$GITHUB_ENV"
+
+      - name: Check out the setup script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ env.SHARED_CI_REF }}
+          path: shared-ci
+          persist-credentials: false
+
+      - name: Assume role
+        env:
+          ROLE_ARN: ${{ secrets.ROLE_ARN }}
+        run: |
+          umask 077
+          creds=$(aws sts assume-role-with-web-identity --no-sign-request \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-aws-test-driver" \
+            --web-identity-token "file://$RUNNER_TEMP/jwt" --output json)
+          rm -f "$RUNNER_TEMP/jwt"
+          for key in AccessKeyId SecretAccessKey SessionToken; do
+            echo "::add-mask::$(jq -r ".Credentials.$key" <<<"$creds")"
+          done
+          mkdir -p "$RUNNER_TEMP/aws"
+          jq -r '"[default]",
+            "aws_access_key_id = \(.Credentials.AccessKeyId)",
+            "aws_secret_access_key = \(.Credentials.SecretAccessKey)",
+            "aws_session_token = \(.Credentials.SessionToken)"' <<<"$creds" > "$RUNNER_TEMP/aws/credentials"
+
+      - name: Register compute and create the encrypted token
+        timeout-minutes: 8
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/aws/credentials
+        run: shared-ci/ci/setup-resources.sh token
+
+      - name: Upload encrypted token
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: handoff-b-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/b
+          retention-days: 1
+
+      - name: Start and verify a game session
+        timeout-minutes: 27
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/aws/credentials
+        run: shared-ci/ci/setup-resources.sh drive
+
+      - name: Remove compute
+        if: always()
+        env:
+          AWS_SHARED_CREDENTIALS_FILE: ${{ runner.temp }}/aws/credentials
+        run: |
+          [ -f "$AWS_SHARED_CREDENTIALS_FILE" ] && shared-ci/ci/setup-resources.sh cleanup
+          rm -rf "$RUNNER_TEMP/aws" "$RUNNER_TEMP/jwt"
