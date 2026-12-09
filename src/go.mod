@@ -6,11 +6,11 @@ replace github.com/amazon-gamelift/amazon-gamelift-servers-go-server-sdk => ./ex
 
 require (
 	github.com/amazon-gamelift/amazon-gamelift-servers-go-server-sdk/v5 v5.6.0
-	github.com/aws/aws-sdk-go-v2 v1.26.1
+	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/config v1.27.9
 	github.com/aws/aws-sdk-go-v2/credentials v1.17.9
 	github.com/aws/aws-sdk-go-v2/service/gamelift v1.30.3
-	github.com/aws/smithy-go v1.20.2
+	github.com/aws/smithy-go v1.28.11
 	github.com/fsnotify/fsnotify v1.7.0
 	github.com/go-logr/logr v1.4.4
 	github.com/go-playground/validator/v10 v10.22.0
