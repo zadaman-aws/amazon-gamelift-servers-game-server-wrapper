@@ -26,37 +26,35 @@ jobs:
       - name: Unit tests
         run: ci/unit-test.sh
 
-  game-session:
+  integration-test:
     if: github.event.pull_request.head.repo.full_name == github.repository
-    concurrency:
-      group: game-session-${{ github.repository }}
-      cancel-in-progress: false
     permissions:
       id-token: write
       contents: read
       actions: read
-    uses: ./.github/workflows/game-session-test.yml
+    uses: ./.github/workflows/integration-test.yml
+    with:
+      build-script: ci/ec2-build.sh
     secrets:
-      FLEET_ID: ${{ secrets.FLEET_ID }}
       ROLE_ARN: ${{ secrets.ROLE_ARN }}
 
-  gate:
+  required-checks:
     if: always()
-    needs: [unit, game-session]
+    needs: [unit, integration-test]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
       - name: Check results
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
-          GAME_SESSION_RESULT: ${{ needs.game-session.result }}
+          INTEGRATION_RESULT: ${{ needs.integration-test.result }}
           FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           echo "unit: $UNIT_RESULT"
-          echo "game-session: $GAME_SESSION_RESULT"
+          echo "integration-test: $INTEGRATION_RESULT"
           [ "$UNIT_RESULT" = success ]
           if [ "$FROM_FORK" = true ]; then
-            [ "$GAME_SESSION_RESULT" = skipped ]
+            [ "$INTEGRATION_RESULT" = skipped ]
           else
-            [ "$GAME_SESSION_RESULT" = success ]
+            [ "$INTEGRATION_RESULT" = success ]
           fi
