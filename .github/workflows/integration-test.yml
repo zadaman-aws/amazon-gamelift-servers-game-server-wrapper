@@ -1,0 +1,130 @@
+name: integration-test
+
+on:
+  workflow_call:
+    inputs:
+      build-script:
+        description: Repo script that writes a GameLift build zip to the path it is given.
+        type: string
+        required: true
+    secrets:
+      ROLE_ARN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-west-2
+  AWS_DEFAULT_REGION: us-west-2
+  RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+  BUILD_KEY: pr-builds/gh-${{ github.run_id }}-${{ github.run_attempt }}/build.zip
+  MAX_BUILD_BYTES: 209715200
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Build the game server zip
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/build"
+          "./$BUILD_SCRIPT" "$RUNNER_TEMP/build/build.zip"
+
+      - name: Upload the zip
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/build/build.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  aws_test_driver:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - name: Download the zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/in"
+          gh run download "$GITHUB_RUN_ID" -n "build-$GITHUB_RUN_ATTEMPT" -D "$RUNNER_TEMP/in"
+
+      - name: Check the zip
+        run: |
+          files=$(find "$RUNNER_TEMP/in" -mindepth 1)
+          [ "$files" = "$RUNNER_TEMP/in/build.zip" ] || { echo "artifact must hold only build.zip" >&2; exit 1; }
+          [ -f "$RUNNER_TEMP/in/build.zip" ] && [ ! -L "$RUNNER_TEMP/in/build.zip" ] || { echo "build.zip is not a regular file" >&2; exit 1; }
+          size=$(stat -c %s "$RUNNER_TEMP/in/build.zip")
+          [ "$size" -gt 0 ] && [ "$size" -le "$MAX_BUILD_BYTES" ] || { echo "build.zip is $size bytes" >&2; exit 1; }
+
+      - name: Get AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: ${{ env.RUN_ID }}-driver
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+          aws-region: us-west-2
+          mask-aws-account-id: true
+
+      - name: Name the test resources
+        env:
+          ACCOUNT: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "bad account ID" >&2; exit 1; }
+          {
+            echo "BUILD_BUCKET=gh-pr-builds-$ACCOUNT-$AWS_REGION"
+            echo "STATE_MACHINE_ARN=arn:aws:states:$AWS_REGION:$ACCOUNT:stateMachine:gh-pr-ec2-run"
+          } >> "$GITHUB_ENV"
+
+      - name: Copy the zip to S3
+        run: |
+          aws s3api put-object --bucket "$BUILD_BUCKET" --key "$BUILD_KEY" \
+            --body "$RUNNER_TEMP/in/build.zip" --checksum-algorithm SHA256 \
+            --query ChecksumSHA256 --output text > /dev/null
+          rm -rf "$RUNNER_TEMP/in"
+
+      - name: Run the integration test
+        timeout-minutes: 50
+        run: |
+          execution=$(aws stepfunctions start-execution \
+            --state-machine-arn "$STATE_MACHINE_ARN" --name "$RUN_ID" \
+            --input "$(jq -cn --arg r "$RUN_ID" --arg k "$BUILD_KEY" '{runId: $r, buildKey: $k}')" \
+            --query executionArn --output text)
+          echo "::add-mask::$execution"
+          while :; do
+            status=$(aws stepfunctions describe-execution --execution-arn "$execution" --query status --output text)
+            [ "$status" != RUNNING ] && break
+            sleep 30
+          done
+          echo "integration test: $status"
+          [ "$status" = SUCCEEDED ]
+
+      - name: Remove the zip
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/in"
